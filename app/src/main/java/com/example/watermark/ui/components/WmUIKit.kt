@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -306,8 +307,8 @@ fun GhostButton(
 /** 浮岛导航：琥珀渐变选中药丸 + 常显文字，取代原来 56dp 通栏图标条。 */
 @Composable
 fun BottomDock(selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
-    val labels = remember { listOf("相机", "相册") }
-    val icons = remember { listOf(WmIcon.Camera, WmIcon.Gallery) }
+    val labels = remember { listOf("工作相机", "旅行相机", "相册") }
+    val icons = remember { listOf(WmIcon.Camera, WmIcon.Pin, WmIcon.Gallery) }
     Row(
         modifier = modifier
             .height(48.dp)
@@ -316,7 +317,7 @@ fun BottomDock(selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modi
             .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(22.dp))
             .padding(5.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         icons.forEachIndexed { index, icon ->
             val active = selected == index
@@ -335,20 +336,22 @@ fun BottomDock(selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modi
                         else Modifier
                     )
                     .clickable { onSelect(index) }
-                    .padding(horizontal = 18.dp),
+                    // 三项并排，横向留白收窄，320dp 窄屏也放得下
+                    .padding(horizontal = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 WmIconView(
                     type = icon,
                     tint = if (active) WmColor.AmberText else WmColor.TextSecondary,
-                    size = 17.dp
+                    size = 15.dp
                 )
                 Text(
                     text = labels[index],
                     color = if (active) WmColor.AmberText else WmColor.TextSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = if (active) FontWeight.Medium else FontWeight.Normal
+                    fontSize = 11.sp,
+                    fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                    maxLines = 1
                 )
             }
         }
@@ -610,7 +613,10 @@ fun StampWatermarkView(
                 ),
                 stroke = stroke,
                 maxLines = 2,
-                modifier = Modifier.padding(top = (3 * scale).dp)
+                modifier = Modifier
+                    .padding(top = (3 * scale).dp)
+                    // 右下角角标常年占位，附加信息行必须收在它左边，否则真机上会和「相机 真实可验」压在一起
+                    .widthIn(max = (248 * scale).dp)
             )
         }
         // 行业明细行：逐行往下排，勾选项用 ✓ / ✗ 表示（成片里是方框+对勾）
@@ -624,7 +630,9 @@ fun StampWatermarkView(
                 ),
                 stroke = stroke,
                 maxLines = 1,
-                modifier = Modifier.padding(top = (1.5 * scale).dp)
+                modifier = Modifier
+                    .padding(top = (1.5 * scale).dp)
+                    .widthIn(max = (248 * scale).dp)
             )
         }
     }

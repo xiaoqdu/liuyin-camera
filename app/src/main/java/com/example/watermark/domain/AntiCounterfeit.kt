@@ -1,5 +1,6 @@
 package com.example.watermark.domain
 
+import com.example.watermark.BuildConfig
 import java.util.Locale
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -20,8 +21,15 @@ object AntiCounterfeit {
     /** 去掉 0/O/1/I 等易混字符，便于人工抄写与电话核对。 */
     private const val ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 
-    /** 应用级密钥：换 App 或换密钥，旧码即失效。 */
-    private const val SECRET = "friends-watermark-camera-2026-v1"
+    /**
+     * 应用级密钥：换 App 或换密钥，旧码即失效。
+     *
+     * 不写死在源码里：由 `local.properties` 的 `liuyin.sign.secret` 注入到 BuildConfig，
+     * 仓库里只有占位串。自己构建时填上自己的密钥即可，换密钥等于让旧码全部失效。
+     */
+    private val SECRET: String = runCatching { BuildConfig.LIUYIN_SIGN_SECRET }
+        .getOrDefault("")
+        .ifBlank { "change-me-before-release" }
 
     /** 12 位防伪码，形如 H1XYCUTP29W3B（这里不带前缀 H，绘制时由 UI 加「防伪」二字）。 */
     fun code(

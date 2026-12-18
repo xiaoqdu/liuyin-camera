@@ -52,7 +52,6 @@ class SettingsRepository(private val context: Context) {
         private val KEY_INDUSTRY_DATA = stringPreferencesKey("industry_data")
         private val KEY_CAMERA_RATIO = stringPreferencesKey("camera_ratio")
         private val KEY_CAMERA_TIMER = intPreferencesKey("camera_timer_sec")
-        private val KEY_CAMERA_BURST = intPreferencesKey("camera_burst")
         private val KEY_CAMERA_FLASH = intPreferencesKey("camera_flash")
         private val KEY_VOLUME_SHUTTER = booleanPreferencesKey("volume_shutter")
         private val KEY_SHOW_LEVEL = booleanPreferencesKey("show_level")
@@ -132,7 +131,6 @@ class SettingsRepository(private val context: Context) {
                 industryData = prefs[KEY_INDUSTRY_DATA] ?: defaultSettings.industryData,
                 cameraRatio = prefs[KEY_CAMERA_RATIO] ?: defaultSettings.cameraRatio,
                 cameraTimerSec = prefs[KEY_CAMERA_TIMER] ?: defaultSettings.cameraTimerSec,
-                cameraBurst = prefs[KEY_CAMERA_BURST] ?: defaultSettings.cameraBurst,
                 cameraFlash = prefs[KEY_CAMERA_FLASH] ?: defaultSettings.cameraFlash,
                 volumeShutter = prefs[KEY_VOLUME_SHUTTER] ?: defaultSettings.volumeShutter,
                 showLevel = prefs[KEY_SHOW_LEVEL] ?: defaultSettings.showLevel,
@@ -183,7 +181,6 @@ class SettingsRepository(private val context: Context) {
             prefs[KEY_INDUSTRY_DATA] = settings.industryData
             prefs[KEY_CAMERA_RATIO] = settings.cameraRatio
             prefs[KEY_CAMERA_TIMER] = settings.cameraTimerSec
-            prefs[KEY_CAMERA_BURST] = settings.cameraBurst
             prefs[KEY_CAMERA_FLASH] = settings.cameraFlash
             prefs[KEY_VOLUME_SHUTTER] = settings.volumeShutter
             prefs[KEY_SHOW_LEVEL] = settings.showLevel

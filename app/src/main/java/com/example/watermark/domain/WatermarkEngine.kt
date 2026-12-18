@@ -463,6 +463,18 @@ class WatermarkEngine {
             canvas.drawText(text, tx, ty, paint)
         }
 
+        // 超宽就按可用宽度截断加省略号，避免越过右边的品牌角标
+        fun drawClippedText(text: String, tx: Float, ty: Float, paint: Paint, maxWidthPx: Float) {
+            if (maxWidthPx <= 0f || paint.measureText(text) <= maxWidthPx) {
+                drawStyledText(text, tx, ty, paint)
+                return
+            }
+            val ellipsis = "…"
+            var cut = text.length
+            while (cut > 1 && paint.measureText(text.substring(0, cut) + ellipsis) > maxWidthPx) cut--
+            drawStyledText(text.substring(0, cut) + ellipsis, tx, ty, paint)
+        }
+
         val timeSize = 88f * s * sizeScale
         val dateSize = 40f * s * sizeScale
         val weekSize = 36f * s * sizeScale
@@ -611,7 +623,8 @@ class WatermarkEngine {
             } else {
                 locBaseline + extraSize + 10f * s
             }
-            drawStyledText(line, x, extraBaseline, extraPaint)
+            // 右下角品牌角标常驻，附加信息行必须收在它左边，否则会和「相机 真实可验」压在一起
+            drawClippedText(line, x, extraBaseline, extraPaint, maxWidthPx = w - x - 250f * s)
         }
 
         // 行业明细行：勾选项先画方框（勾上用琥珀色对勾），再画文字

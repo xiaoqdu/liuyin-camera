@@ -47,6 +47,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -115,8 +116,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -153,6 +156,8 @@ fun CameraScreen(
 
     val session = remember { CameraSession() }
     var cameraReady by remember { mutableStateOf(false) }
+    // 预览流是否真的在出帧；出帧前压一层加载态，避免看到纯黑以为坏了
+    var previewStreaming by remember { mutableStateOf(false) }
     var cameraError by remember { mutableStateOf<String?>(null) }
     val previewViewRef = remember { mutableStateOf<PreviewView?>(null) }
     var currentLocation by remember { mutableStateOf<String?>(null) }
@@ -166,7 +171,6 @@ fun CameraScreen(
     val ratio = settings.cameraRatio
     // 全屏档的真实比例由取景框几何算出，见 CameraRatioBridge
     val timerSec = settings.cameraTimerSec
-    val burst = settings.cameraBurst
     val flashMode = settings.cameraFlash
     val scope = rememberCoroutineScope()
     fun updateSettings(block: (WatermarkSettings) -> WatermarkSettings) {
@@ -196,7 +200,15 @@ fun CameraScreen(
     LaunchedEffect(lensFacing, retryTick) {
         // 等 PreviewView 真正挂上再绑定，避免首帧 ref 为空导致反复重启、cameraReady 一直 false
         val previewView = snapshotFlow { previewViewRef.value }.filterNotNull().first()
+        // 切 tab / 冷启动时视图可能还没进窗口、没量出尺寸，这时候绑出来的 Surface 是空的，
+        // 表现就是「绑定成功但预览全黑」。先等它可见且拿到宽高再绑。
+        withTimeoutOrNull(3000) {
+            snapshotFlow { previewView.isAttachedToWindow && previewView.isShown && previewView.width > 0 && previewView.height > 0 }
+                .filter { it }
+                .first()
+        }
         cameraReady = false
+        previewStreaming = false
         cameraError = null
         try {
             val cameraProvider = withContext(Dispatchers.IO) {
@@ -211,11 +223,12 @@ fun CameraScreen(
                 )
                 .build()
             // PreviewView 自己管 Surface 与画面比例（FIT_CENTER），取景框看到的就是完整画面
+            // 竖屏机型的显示方向要显式告诉 CameraX，否则部分机型按传感器 0° 配置预览流，画面不出
+            val rotation = previewView.display?.rotation ?: android.view.Surface.ROTATION_0
             val preview = Preview.Builder()
                 .setResolutionSelector(sensorRatio)
-                .build().also { p ->
-                    p.setSurfaceProvider(previewView.surfaceProvider)
-                }
+                .setTargetRotation(rotation)
+                .build()
             val imgCapture = ImageCapture.Builder()
                 .setResolutionSelector(sensorRatio)
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
@@ -224,6 +237,8 @@ fun CameraScreen(
             cameraProvider.unbindAll()
             val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
             val boundCamera = cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview, imgCapture)
+            // 先绑用例再挂 SurfaceProvider（旅行相机那条链路在真机上验证过能出图，顺序照搬）
+            preview.setSurfaceProvider(previewView.surfaceProvider)
 
             session.provider = cameraProvider
             session.imageCapture = imgCapture
@@ -237,11 +252,24 @@ fun CameraScreen(
             zoomRatio = 1f
             cameraReady = true
             Log.d("CameraScreen", "camera ready")
+            // 部分机型首帧不出图（绑定成功但画面全黑）：等一拍把 SurfaceProvider 摘掉再挂回去，
+            // 逼它重新申请一块 Surface。只补一次，反复摘挂反而更容易卡在黑屏。
+            kotlinx.coroutines.delay(900)
+            preview.setSurfaceProvider(null)
+            kotlinx.coroutines.delay(150)
+            preview.setSurfaceProvider(previewView.surfaceProvider)
+            previewStreaming = true
+            Log.d("CameraScreen", "preview surface re-attached")
         } catch (e: CancellationException) {
             Log.d("CameraScreen", "camera init cancelled")
         } catch (e: Exception) {
             cameraError = "相机初始化失败：${e.message}"
             Log.e("CameraScreen", "Camera init failed", e)
+            // 初始化失败自动重试，用户不用手动退出重进
+            if (retryTick < 3) {
+                kotlinx.coroutines.delay(700)
+                retryTick++
+            }
         }
     }
 
@@ -367,68 +395,38 @@ fun CameraScreen(
         }
     }
 
-    // 拍照主流程：定时倒计时 → 连拍 N 张 → 进预览页
+    // 拍照主流程：定时倒计时 → 拍一张 → 进预览页（连拍已移除）
     fun startCaptureSequence() {
         if (loadingCapture || !cameraReady) {
             Log.d("CameraScreen", "capture skipped loading=$loadingCapture ready=$cameraReady")
             return
         }
-        val target = burst.coerceAtLeast(1)
-        Log.d("CameraScreen", "capture start target=$target timer=$timerSec ratio=$ratio")
+        Log.d("CameraScreen", "capture start timer=$timerSec ratio=$ratio")
         loadingCapture = true
-        val shots = mutableListOf<Uri>()
-        var done = 0
-
-        fun finish() {
-            loadingCapture = false
-            Log.d("CameraScreen", "capture finish got=${shots.size}/$target")
-            saveAndNavigate(shots, navController)
-        }
-
-        fun step() {
-            if (done >= target) {
-                finish()
-                return
+        capturePhoto(
+            imageCaptureRef = session.imageCapture,
+            executor = executor,
+            context = context,
+            aspect = CameraRatioBridge.fullAspect,
+            onCaptured = { bitmap ->
+                val u = PhotoCache.save(bitmap, context)
+                loadingCapture = false
+                Log.d("CameraScreen", "capture finish uri=$u")
+                saveAndNavigate(listOfNotNull(u), navController)
+            },
+            onError = { msg ->
+                Log.w("CameraScreen", "capture error: $msg")
+                loadingCapture = false
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             }
-            capturePhoto(
-                imageCaptureRef = session.imageCapture,
-                executor = executor,
-                context = context,
-                ratio = ratio,
-                onCaptured = { bitmap ->
-                    val u = PhotoCache.saveForBatch(bitmap, context)
-                    u?.let { shots.add(it) }
-                    done++
-                    Log.d("CameraScreen", "burst captured $done/$target, uri=$u")
-                    if (done >= target || u == null) {
-                        finish()
-                    } else {
-                        // 真机连续 takePicture 容易 busy，留一点间隔
-                        scope.launch {
-                            delay(200)
-                            step()
-                        }
-                    }
-                },
-                onError = { msg ->
-                    Log.w("CameraScreen", "burst error at ${done + 1}/$target: $msg")
-                    if (shots.isNotEmpty()) {
-                        finish()
-                    } else {
-                        loadingCapture = false
-                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                    }
-                }
-            )
-        }
-        step()
+        )
     }
 
     var timerJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     val onShutter: () -> Unit = onShutter@{
         Log.d(
             "CameraScreen",
-            "shutter pressed loading=$loadingCapture ready=$cameraReady timer=$timerSec burst=$burst countdown=$countdownLeft"
+            "shutter pressed loading=$loadingCapture ready=$cameraReady timer=$timerSec countdown=$countdownLeft"
         )
         if (loadingCapture) return@onShutter
         if (countdownLeft > 0) {
@@ -490,43 +488,53 @@ fun CameraScreen(
         // 内层坐标系尺寸（等价导出的 1080px 画布），四边 5% 内缩与导出锚点完全一致
         val innerW = frameWidth / wmScale
         val innerH = frameHeight / wmScale
-        // 水印边距必须与导出引擎逐像素同一套：
-        // STAMP 导出用 28s/34s（s=出片宽/1080），在 360dp 基准层里等价 9.333dp / 11.333dp；
-        // 卡片导出用 5%/95% 锚点，这里同样取 5%。
+        // 水印边距与字号直接按 frameWidth 折算，和导出引擎 s = 出片宽/1080 严格等价：
+        // 导出 marginX = 28s、marginY = 34s；STAMP 走这套，卡片走 5%/95% 锚点。
         val stampLayout =
             com.example.watermark.domain.IndustryLayout.effectiveLayout(settings) ==
                 com.example.watermark.data.WatermarkLayout.STAMP
-        val padX = if (stampLayout) 9.333.dp else innerW * 0.05f
-        val padY = if (stampLayout) 11.333.dp else innerH * 0.05f
+        // k：相对 360dp 设计基准的缩放系数，等于导出的 s（1dp 设计值 ↔ 3px 出片值）
+        val k = frameWidth / 360.dp
+        val edgeX = frameWidth * (28f / 1080f)
+        val edgeY = frameWidth * (34f / 1080f)
+        val padX = if (stampLayout) edgeX else frameWidth * 0.05f
+        val padY = if (stampLayout) edgeY else frameHeight * 0.05f
         Log.d(
             "CameraScreen",
-            "density=${androidx.compose.ui.platform.LocalDensity.current.density} " +
-                "maxW=$maxWidth maxH=$maxHeight frame=${frameWidth}x${frameHeight} " +
-                "left=$frameLeft top=$frameTop inner=${innerW}x${innerH} scale=$wmScale ratio=$ratio"
+            "frame=${frameWidth}x${frameHeight} left=$frameLeft top=$frameTop k=$k " +
+                "pad=$padX,$padY ratio=$ratio"
         )
 
         // 1. 取景层：框内即出片范围（完整画面，不裁）
-        AndroidView(
-            factory = { ctx ->
-                PreviewView(ctx).apply {
-                    scaleType = PreviewView.ScaleType.FIT_CENTER
-                    implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                    previewViewRef.value = this
-                }
-            },
+        // 尺寸与偏移交给外层 Box，AndroidView 自己铺满它——直接用 offset 移动 AndroidView
+        // 会让预览（尤其 SurfaceView）落在错误位置甚至整块黑掉
+        Box(
             modifier = Modifier
                 .size(frameWidth, frameHeight)
                 .offset(x = frameLeft, y = frameTop)
                 .clip(RoundedCornerShape(16.dp))
-                .pointerInput(Unit) {
-                    detectTransformGestures { _, _, gestureZoom, _ ->
-                        if (gestureZoom != 1f) {
-                            zoomRatio = (zoomRatio * gestureZoom)
-                                .coerceIn(zoomRange.start, zoomRange.endInclusive)
+                .background(Color.Black)
+        ) {
+            AndroidView(
+                factory = { ctx ->
+                    PreviewView(ctx).apply {
+                        scaleType = PreviewView.ScaleType.FIT_CENTER
+                        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                        previewViewRef.value = this
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectTransformGestures { _, _, gestureZoom, _ ->
+                            if (gestureZoom != 1f) {
+                                zoomRatio = (zoomRatio * gestureZoom)
+                                    .coerceIn(zoomRange.start, zoomRange.endInclusive)
+                            }
                         }
                     }
-                }
-        )
+            )
+        }
 
         // 2. 框外压暗：框内不动一像素，所见即所得
         Canvas(Modifier.fillMaxSize()) {
@@ -610,16 +618,11 @@ fun CameraScreen(
                 .clip(RoundedCornerShape(16.dp)),
             contentAlignment = Alignment.TopStart
         ) {
-            // 内层按 360dp 设计基准布局，再整体放大到框大小：与导出 s = 图片宽/1080 等价
+            // 直接以取景框为坐标系（不再套 360dp 内层 + graphicsLayer，避免被约束压小后整体偏移）
             Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .size(frameWidth / wmScale, frameHeight / wmScale)
-                    .graphicsLayer {
-                        scaleX = wmScale
-                        scaleY = wmScale
-                        transformOrigin = TransformOrigin(0f, 0f)
-                    }
+                    .fillMaxSize()
             ) {
                 Box(
                     modifier = Modifier
@@ -669,42 +672,42 @@ fun CameraScreen(
                                 details = stampParts.details.map { it.asText() },
                                 color = Color(settings.watermarkColor),
                                 bgColor = Color(settings.watermarkBgColor),
-                                scale = 0.95f * stampSizeScale(settings.watermarkSize),
+                                scale = 0.95f * k * stampSizeScale(settings.watermarkSize),
                                 plate = stampHasPlate(settings.watermarkStyle),
                                 pill = stampIsPill(settings.watermarkStyle),
                                 stroke = settings.watermarkStyle == com.example.watermark.data.WatermarkStyle.STROKE,
-                                modifier = Modifier.widthIn(max = 324.dp)
+                                modifier = Modifier.widthIn(max = 324.dp * k)
                             )
                         } else {
                             WatermarkView(
                                 settings = settings,
                                 text = wmText,
                                 details = stampParts.details.map { it.asText() },
-                                fontSize = (21f * stampSizeScale(settings.watermarkSize)).sp,
+                                fontSize = (21f * k * stampSizeScale(settings.watermarkSize)).sp,
                                 maxLines = 3,
-                                modifier = Modifier.widthIn(max = 236.dp)
+                                modifier = Modifier.widthIn(max = 236.dp * k)
                             )
                         }
                     }
                 }
 
-                // 右上角坐标地图：导出 marginX = 28s、marginY = 34s，s=1 时约 9.3dp / 11.3dp
+                // 右上角坐标地图：导出 marginX = 28s、marginY = 34s
                 StampMapThumb(
                     latitude = currentFix?.latitude,
                     longitude = currentFix?.longitude,
-                    scale = 1f,
+                    scale = k,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(end = 9.3.dp, top = 11.3.dp)
+                        .padding(end = edgeX, top = edgeY)
                 )
 
                 // 右下角品牌角标：与地图同一套边距
                 StampBrandMark(
                     code = stampParts.code,
-                    scale = 1f,
+                    scale = k,
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(end = 9.3.dp, bottom = 11.3.dp)
+                        .padding(end = edgeX, bottom = edgeY)
                 )
             }
         }
@@ -767,18 +770,6 @@ fun CameraScreen(
                         else -> 0
                     }
                     updateSettings { it.copy(cameraTimerSec = next) }
-                }
-            )
-            ShootTool(
-                label = if (burst <= 1) "连拍" else "连拍 $burst",
-                active = burst > 1,
-                onClick = {
-                    val next = when (burst) {
-                        1 -> 3
-                        3 -> 5
-                        else -> 1
-                    }
-                    updateSettings { it.copy(cameraBurst = next) }
                 }
             )
             ShootTool(
@@ -878,7 +869,7 @@ fun CameraScreen(
 
             Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
                 ShutterButton(
-                    enabled = cameraReady && !loadingCapture,
+                    enabled = cameraReady && previewStreaming && !loadingCapture,
                     onClick = { latestOnShutter() }
                 )
             }
@@ -936,7 +927,7 @@ fun CameraScreen(
                     )
                 }
             }
-            !cameraReady -> {
+            !cameraReady || !previewStreaming -> {
                 Box(Modifier.fillMaxSize().background(Color(0x66000000)), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = WmColor.Amber, strokeWidth = 2.5.dp, modifier = Modifier.size(28.dp))
                 }
@@ -1025,7 +1016,7 @@ private fun LocationChip(location: String?, manual: String) {
 }
 
 @Composable
-private fun ShutterButton(enabled: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+internal fun ShutterButton(enabled: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val inner by animateDpAsState(if (pressed) 52.dp else 62.dp, tween(90), label = "shutterInner")
@@ -1118,7 +1109,8 @@ fun capturePhoto(
     imageCaptureRef: ImageCapture?,
     executor: Executor,
     context: android.content.Context,
-    ratio: String = "4:3",
+    /** 出片画布比例（高 / 宽），直接取自取景框几何，保证框与成片逐像素同比例。 */
+    aspect: Float = 4f / 3f,
     onCaptured: (Bitmap) -> Unit,
     onError: (String) -> Unit
 ) {
@@ -1139,7 +1131,7 @@ fun capturePhoto(
                     try {
                         val decoded = decodeSampled(file)
                         file.delete()
-                        val bitmap = decoded?.let { fitToRatio(it, ratio, CameraRatioBridge.fullAspect) }
+                        val bitmap = decoded?.let { fitToRatio(it, aspect) }
                         android.os.Handler(android.os.Looper.getMainLooper()).post {
                             if (bitmap != null) onCaptured(bitmap) else onError("拍照失败：无法解码")
                         }
@@ -1165,14 +1157,7 @@ fun capturePhoto(
  * 空出来的区域用同一张图模糊铺底（letterbox），所以横竖都不会丢画面。
  * target 统一按「高 / 宽」表达，与 current 同量纲，避免横竖颠倒。
  */
-private fun fitToRatio(bitmap: Bitmap, ratio: String, fullAspect: Float = 1.5f): Bitmap {
-    val target = when (ratio) {
-        "4:3" -> 4f / 3f
-        "16:9" -> 16f / 9f
-        "1:1" -> 1f
-        "FULL" -> fullAspect
-        else -> 3f / 4f
-    }
+private fun fitToRatio(bitmap: Bitmap, target: Float): Bitmap {
     val w = bitmap.width
     val h = bitmap.height
     if (w <= 0 || h <= 0) return bitmap
@@ -1185,24 +1170,10 @@ private fun fitToRatio(bitmap: Bitmap, ratio: String, fullAspect: Float = 1.5f):
     val canvas = android.graphics.Canvas(out)
     val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
 
-    // 1) 底色：原图缩到 36px 宽再等比放大铺满（cover），廉价的柔和模糊
-    val bw = 36
-    val bh = maxOf(1, (h.toFloat() * bw / w).toInt())
-    val tiny = Bitmap.createScaledBitmap(bitmap, bw, bh, true)
-    val cover = maxOf(cw.toFloat() / bw, ch.toFloat() / bh)
-    val dw = bw * cover
-    val dh = bh * cover
-    canvas.drawBitmap(
-        tiny, null,
-        android.graphics.RectF((cw - dw) / 2f, (ch - dh) / 2f, (cw + dw) / 2f, (ch + dh) / 2f),
-        paint
-    )
-    if (tiny !== bitmap) tiny.recycle()
+    // 留白的边保持纯黑（与取景框里的黑边一致，不铺模糊底、不压暗）
+    canvas.drawColor(android.graphics.Color.BLACK)
 
-    // 2) 压暗一档，让完整画面主体更跳
-    canvas.drawColor(android.graphics.Color.argb(56, 0, 0, 0))
-
-    // 3) 完整画面等比居中，不裁不拉伸
+    // 完整画面等比居中，不裁不拉伸
     canvas.drawBitmap(bitmap, (cw - w) / 2f, (ch - h) / 2f, paint)
     return out
 }

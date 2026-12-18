@@ -130,7 +130,7 @@ fun MainApp(
         }
     }
 
-    val showDock = route == AppScreen.CAMERA.route || route == AppScreen.GALLERY.route
+    val showDock = route == AppScreen.CAMERA.route || route == AppScreen.TRAVEL.route || route == AppScreen.GALLERY.route
 
     Box(
         modifier = Modifier
@@ -140,7 +140,13 @@ fun MainApp(
         NavigationHost(
             navController = navController,
             route = route,
-            onScreenChange = { dockIndex = if (it == AppScreen.GALLERY) 1 else 0 },
+            onScreenChange = {
+                dockIndex = when (it) {
+                    AppScreen.GALLERY -> 2
+                    AppScreen.TRAVEL -> 1
+                    else -> 0
+                }
+            },
             settingsRepository = settingsRepository,
             photoDao = photoDao
         )
@@ -159,7 +165,11 @@ fun MainApp(
                 BottomDock(
                     selected = dockIndex,
                     onSelect = { index ->
-                        val target = if (index == 0) AppScreen.CAMERA else AppScreen.GALLERY
+                        val target = when (index) {
+                            1 -> AppScreen.TRAVEL
+                            2 -> AppScreen.GALLERY
+                            else -> AppScreen.CAMERA
+                        }
                         if (route != target.route) {
                             navController.navigate(target.route) {
                                 popUpTo(AppScreen.CAMERA.route) { inclusive = false }
@@ -192,7 +202,8 @@ fun MainApp(
 }
 
 enum class AppScreen(val route: String, val label: String) {
-    CAMERA("camera", "相机"),
+    CAMERA("camera", "工作相机"),
+    TRAVEL("travel", "旅行相机"),
     GALLERY("gallery", "相册")
 }
 
@@ -230,6 +241,10 @@ fun NavigationHost(
         composable(AppScreen.GALLERY.route) {
             onScreenChange(AppScreen.GALLERY)
             PhotoGalleryScreen(navController = navController, photoDao = photoDao)
+        }
+        composable(AppScreen.TRAVEL.route) {
+            onScreenChange(AppScreen.TRAVEL)
+            com.example.watermark.ui.screens.travel.TravelScreen(navController = navController)
         }
         composable("settings") {
             SettingsScreen(

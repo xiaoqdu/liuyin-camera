@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -197,18 +198,15 @@ fun WatermarkPreviewScreen(
         }
         val rectLeft = (maxWidth - rectW) / 2
         val rectTop = insetTop + (areaH - rectH) / 2
-        // 内层按 360dp 基准布局再整体放大：与导出 s = 图片宽 / 1080 等价
-        val wmScale = rectW / 360.dp
-        // 四边 5% 内缩，与导出锚点同源
-        val innerW = rectW / wmScale
-        val innerH = rectH / wmScale
-        // 与导出引擎逐像素同一套：STAMP 用 28s/34s（360dp 基准层等价 9.333/11.333dp），
-        // 卡片用 5%/95% 锚点
+        // 字号与边距直接按图片显示宽折算，和导出引擎 s = 出片宽/1080 严格等价（不再套缩放层）
+        val k = rectW / 360.dp
+        val edgeX = rectW * (28f / 1080f)
+        val edgeY = rectW * (34f / 1080f)
         val stampLayout =
             com.example.watermark.domain.IndustryLayout.effectiveLayout(settings) ==
                 com.example.watermark.data.WatermarkLayout.STAMP
-        val padX = if (stampLayout) 9.333.dp else innerW * 0.05f
-        val padY = if (stampLayout) 11.333.dp else innerH * 0.05f
+        val padX = if (stampLayout) edgeX else rectW * 0.05f
+        val padY = if (stampLayout) edgeY else rectH * 0.05f
 
         bmp?.let { bitmap ->
             Image(
@@ -232,12 +230,7 @@ fun WatermarkPreviewScreen(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .size(rectW / wmScale, rectH / wmScale)
-                    .graphicsLayer {
-                        scaleX = wmScale
-                        scaleY = wmScale
-                        transformOrigin = TransformOrigin(0f, 0f)
-                    }
+                    .fillMaxSize()
             ) {
                 // 水印：真实可拖，位移最终写入导出（与导出同一套锚点与边距）
                 Box(
@@ -305,7 +298,7 @@ fun WatermarkPreviewScreen(
                                     details = stampParts.details.map { it.asText() },
                                     color = androidx.compose.ui.graphics.Color(settings.watermarkColor),
                                     bgColor = androidx.compose.ui.graphics.Color(settings.watermarkBgColor),
-                                    scale = 1f * stampSizeScale(settings.watermarkSize),
+                                    scale = 0.95f * k * stampSizeScale(settings.watermarkSize),
                                     plate = stampHasPlate(settings.watermarkStyle),
                                     pill = stampIsPill(settings.watermarkStyle),
                                     stroke = settings.watermarkStyle == com.example.watermark.data.WatermarkStyle.STROKE
@@ -315,7 +308,7 @@ fun WatermarkPreviewScreen(
                                     settings = settings,
                                     text = text,
                                     details = stampParts.details.map { it.asText() },
-                                    fontSize = (21f * stampSizeScale(settings.watermarkSize)).sp,
+                                    fontSize = (21f * k * stampSizeScale(settings.watermarkSize)).sp,
                                     maxLines = 4
                                 )
                             }
@@ -327,19 +320,19 @@ fun WatermarkPreviewScreen(
                 StampMapThumb(
                     latitude = currentFix?.latitude,
                     longitude = currentFix?.longitude,
-                    scale = 1f,
+                    scale = k,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(end = 9.3.dp, top = 11.3.dp)
+                        .padding(end = edgeX, top = edgeY)
                 )
 
                 // 右下角品牌角标
                 StampBrandMark(
                     code = stampParts.code,
-                    scale = 1f,
+                    scale = k,
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(end = 9.3.dp, bottom = 11.3.dp)
+                        .padding(end = edgeX, bottom = edgeY)
                 )
             }
         }

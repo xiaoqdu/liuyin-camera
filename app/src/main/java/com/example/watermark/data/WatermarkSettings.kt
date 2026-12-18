@@ -46,8 +46,6 @@ data class WatermarkSettings(
     val cameraRatio: String = "4:3",
     /** 定时拍照秒数，0 = 关闭。 */
     val cameraTimerSec: Int = 0,
-    /** 连拍张数，1 = 单张。 */
-    val cameraBurst: Int = 1,
     /** 闪光灯：0 关闭 / 1 常亮 / 2 自动。 */
     val cameraFlash: Int = 0,
     /** 音量键当快门。 */
