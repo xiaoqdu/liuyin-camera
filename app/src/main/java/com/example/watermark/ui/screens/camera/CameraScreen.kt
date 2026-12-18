@@ -15,6 +15,7 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -45,6 +46,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -69,8 +71,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -149,7 +154,7 @@ fun CameraScreen(
     val session = remember { CameraSession() }
     var cameraReady by remember { mutableStateOf(false) }
     var cameraError by remember { mutableStateOf<String?>(null) }
-    val textureViewRef = remember { mutableStateOf<TextureView?>(null) }
+    val previewViewRef = remember { mutableStateOf<PreviewView?>(null) }
     var currentLocation by remember { mutableStateOf<String?>(null) }
     var currentFix by remember { mutableStateOf<LocationProvider.Fix?>(null) }
     var lensFacing by rememberSaveable { mutableStateOf(CameraSelector.LENS_FACING_BACK) }
@@ -188,20 +193,18 @@ fun CameraScreen(
     }
 
     LaunchedEffect(lensFacing, retryTick) {
-        // 等 TextureView 真正挂上再绑定，避免首帧 ref 为空导致反复重启、cameraReady 一直 false
-        val textureView = snapshotFlow { textureViewRef.value }.filterNotNull().first()
+        // 等 PreviewView 真正挂上再绑定，避免首帧 ref 为空导致反复重启、cameraReady 一直 false
+        val previewView = snapshotFlow { previewViewRef.value }.filterNotNull().first()
         cameraReady = false
         cameraError = null
         try {
             val cameraProvider = withContext(Dispatchers.IO) {
                 ProcessCameraProvider.getInstance(context).get()
             }
-            val surface = Surface(textureView.surfaceTexture)
-            Log.d("CameraScreen", "binding preview for surface=$surface")
+            Log.d("CameraScreen", "binding preview for previewView=$previewView")
+            // PreviewView 自己管 Surface 与画面比例（FIT_CENTER），取景框看到的就是完整画面
             val preview = Preview.Builder().build().also { p ->
-                p.setSurfaceProvider { request ->
-                    request.provideSurface(surface, ContextCompat.getMainExecutor(context)) { }
-                }
+                p.setSurfaceProvider(previewView.surfaceProvider)
             }
             val imgCapture = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
@@ -448,38 +451,41 @@ fun CameraScreen(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(WmColor.Ink)) {
         val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-        // 安全框按出片比例走：4:3 竖幅 / 16:9 竖幅 / 1:1 / 全屏
-        val frameWidth = maxWidth * 0.754f
-        val frameHeight = when (ratio) {
-            "1:1" -> frameWidth
-            "16:9" -> frameWidth * 16f / 9f
-            "FULL" -> maxHeight * 0.82f
-            else -> frameWidth * 4f / 3f
-        }.coerceAtMost(maxHeight * 0.92f)
-        val centerY = maxHeight * 0.44f
-        val halfW = frameWidth / 2
-        val cyOffset = centerY - maxHeight / 2
+        // 出片画布比例（高 / 宽）：4:3 / 9:16 / 1:1，全屏不裁 = 传感器 3:4
+        val targetAspect = when (ratio) {
+            "1:1" -> 1f
+            "16:9" -> 16f / 9f
+            "FULL" -> 3f / 2f
+            else -> 4f / 3f
+        }
+        // 取景框 = 出片画布在屏幕上的投影，比例严格一致，框里看到的就是最后那张图
+        val topBar = 146.dp
+        val bottomBar = navBottom + 232.dp
+        val availH = maxHeight - topBar - bottomBar
+        var frameWidth = maxWidth * 0.94f
+        var frameHeight = frameWidth * targetAspect
+        if (frameHeight > availH) {
+            frameHeight = availH
+            frameWidth = frameHeight / targetAspect
+        }
+        val frameLeft = (maxWidth - frameWidth) / 2
+        val frameTop = topBar + (availH - frameHeight) / 2
+        // 设计基准 360dp ↔ 导出 1080px，缩放层保证水印字号与间距和导出一致
+        val wmScale = frameWidth / 360.dp
 
-        // 1. 取景层
+        // 1. 取景层：框内即出片范围（完整画面，不裁）
         AndroidView(
             factory = { ctx ->
-                TextureView(ctx).apply {
-                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                            textureViewRef.value = this@apply
-                        }
-                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
-                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                            textureViewRef.value = null
-                            session.provider?.unbindAll()
-                            return true
-                        }
-                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
-                    }
+                PreviewView(ctx).apply {
+                    scaleType = PreviewView.ScaleType.FIT_CENTER
+                    implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                    previewViewRef.value = this
                 }
             },
             modifier = Modifier
-                .fillMaxSize()
+                .size(frameWidth, frameHeight)
+                .offset(x = frameLeft, y = frameTop)
+                .clip(RoundedCornerShape(16.dp))
                 .pointerInput(Unit) {
                     detectTransformGestures { _, _, gestureZoom, _ ->
                         if (gestureZoom != 1f) {
@@ -490,22 +496,28 @@ fun CameraScreen(
                 }
         )
 
-        // 2. 上下压暗，让浮层有落点
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        0f to Color(0xCC05070A),
-                        0.32f to Color(0x0005070A),
-                        0.72f to Color(0x0005070A),
-                        1f to Color(0xE605070A)
-                    )
-                )
-        )
-
-        // 3. 三分网格（整屏）+ 3:4 安全框四角
+        // 2. 框外压暗：框内不动一像素，所见即所得
         Canvas(Modifier.fillMaxSize()) {
+            val fl = frameLeft.toPx()
+            val ft = frameTop.toPx()
+            val fw = frameWidth.toPx()
+            val fh = frameHeight.toPx()
+            val fr = fl + fw
+            val fb = ft + fh
+            val scrim = Color(0xF005070A)
+            drawRect(scrim, Offset(0f, 0f), Size(size.width, ft))
+            drawRect(scrim, Offset(0f, fb), Size(size.width, size.height - fb))
+            drawRect(scrim, Offset(0f, ft), Size(fl, fh))
+            drawRect(scrim, Offset(fr, ft), Size(size.width - fr, fh))
+        }
+
+        // 3. 取景框内：三分网格 + 四角括号
+        Canvas(
+            Modifier
+                .size(frameWidth, frameHeight)
+                .offset(x = frameLeft, y = frameTop)
+                .clip(RoundedCornerShape(16.dp))
+        ) {
             if (gridOn) {
                 for (i in 1..2) {
                     val x = size.width * i / 3f
@@ -514,24 +526,17 @@ fun CameraScreen(
                     drawLine(Color(0x29FFFFFF), Offset(0f, y), Offset(size.width, y), 1.dp.toPx())
                 }
             }
-            val cx = size.width / 2f
-            val cy = size.height / 2f + cyOffset.toPx()
-            val halfWpx = halfW.toPx()
-            val halfHpx = (frameHeight / 2).toPx()
-            val left = cx - halfWpx
-            val right = cx + halfWpx
-            val top = cy - halfHpx
-            val bottom = cy + halfHpx
+            val inset = 2.dp.toPx()
             val corner = 20.dp.toPx()
             val stroke = 1.5.dp.toPx()
             val c = Color(0x8CFFFFFF)
 
-            // 四角括号
+            // 四角括号：贴着框边
             listOf(
-                Triple(Offset(left, top), 1f, 1f),
-                Triple(Offset(right, top), -1f, 1f),
-                Triple(Offset(left, bottom), 1f, -1f),
-                Triple(Offset(right, bottom), -1f, -1f)
+                Triple(Offset(inset, inset), 1f, 1f),
+                Triple(Offset(size.width - inset, inset), -1f, 1f),
+                Triple(Offset(inset, size.height - inset), 1f, -1f),
+                Triple(Offset(size.width - inset, size.height - inset), -1f, -1f)
             ).forEach { (p, sx, sy) ->
                 drawLine(c, p, Offset(p.x + corner * sx, p.y), stroke, StrokeCap.Round)
                 drawLine(c, p, Offset(p.x, p.y + corner * sy), stroke, StrokeCap.Round)
@@ -565,89 +570,117 @@ fun CameraScreen(
             GlassIconButton(icon = WmIcon.Gear, onClick = { navController.navigate("settings") }, size = 38.dp)
         }
 
-        // 5. 水印（真实渲染，跟着设置走；底部让位给拍摄控件）
+        // 5. 水印层：坐标系 = 取景框 = 出片画布，位置与字号跟导出同一套基准
         Box(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(start = 16.dp, end = 16.dp, top = 150.dp, bottom = navBottom + 318.dp),
-            contentAlignment = when (settings.watermarkPosition) {
-                WatermarkPosition.TOP_LEFT -> Alignment.TopStart
-                WatermarkPosition.TOP_RIGHT -> Alignment.TopEnd
-                WatermarkPosition.BOTTOM_LEFT -> Alignment.BottomStart
-                WatermarkPosition.BOTTOM_RIGHT -> Alignment.BottomEnd
-                WatermarkPosition.CENTER -> Alignment.Center
-            }
+                .size(frameWidth, frameHeight)
+                .offset(x = frameLeft, y = frameTop)
+                .clip(RoundedCornerShape(16.dp))
         ) {
-            Column(
-                horizontalAlignment = if (settings.watermarkPosition == WatermarkPosition.TOP_RIGHT ||
-                    settings.watermarkPosition == WatermarkPosition.BOTTOM_RIGHT
-                ) Alignment.End else Alignment.Start
+            // 内层按 360dp 设计基准布局，再整体放大到框大小：与导出 s = 图片宽/1080 等价
+            Box(
+                modifier = Modifier
+                    .size(frameWidth / wmScale, frameHeight / wmScale)
+                    .graphicsLayer {
+                        scaleX = wmScale
+                        scaleY = wmScale
+                        transformOrigin = TransformOrigin(0f, 0f)
+                    }
             ) {
-                AnimatedVisibility(visible = tipVisible, enter = fadeIn(), exit = fadeOut()) {
-                    Row(
-                        modifier = Modifier
-                            .padding(bottom = 7.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0x29FFB43A))
-                            .border(1.dp, Color(0x6BFFB43A), RoundedCornerShape(14.dp))
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        // 导出锚点是 5% 内缩；底部再留出右下角标的位置（导出同样会避让）
+                        .padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 52.dp),
+                    contentAlignment = when (settings.watermarkPosition) {
+                        WatermarkPosition.TOP_LEFT -> Alignment.TopStart
+                        WatermarkPosition.TOP_RIGHT -> Alignment.TopEnd
+                        WatermarkPosition.BOTTOM_LEFT -> Alignment.BottomStart
+                        WatermarkPosition.BOTTOM_RIGHT -> Alignment.BottomEnd
+                        WatermarkPosition.CENTER -> Alignment.Center
+                    }
+                ) {
+                    Column(
+                        horizontalAlignment = if (settings.watermarkPosition == WatermarkPosition.TOP_RIGHT ||
+                            settings.watermarkPosition == WatermarkPosition.BOTTOM_RIGHT
+                        ) Alignment.End else Alignment.Start
                     ) {
-                        WmIconView(WmIcon.Plus, tint = Color(0xFFFFD79A), size = 13.dp)
-                        Text(
-                            " 拖动水印可微调位置",
-                            color = Color(0xFFFFD79A),
-                            fontSize = 11.sp
-                        )
+                        AnimatedVisibility(visible = tipVisible, enter = fadeIn(), exit = fadeOut()) {
+                            Row(
+                                modifier = Modifier
+                                    .padding(bottom = 7.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Color(0x29FFB43A))
+                                    .border(1.dp, Color(0x6BFFB43A), RoundedCornerShape(14.dp))
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                WmIconView(WmIcon.Plus, tint = Color(0xFFFFD79A), size = 13.dp)
+                                Text(
+                                    " 拖动水印可微调位置",
+                                    color = Color(0xFFFFD79A),
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                        if (com.example.watermark.domain.IndustryLayout.effectiveLayout(settings) == com.example.watermark.data.WatermarkLayout.STAMP) {
+                            StampWatermarkView(
+                                time = stampParts.time,
+                                date = stampParts.date,
+                                week = stampParts.week,
+                                location = stampParts.location,
+                                coordinate = stampParts.coordinate,
+                                title = stampParts.title,
+                                extra = stampParts.extra,
+                                details = stampParts.details.map { it.asText() },
+                                color = Color(settings.watermarkColor),
+                                bgColor = Color(settings.watermarkBgColor),
+                                scale = 0.95f * stampSizeScale(settings.watermarkSize),
+                                plate = stampHasPlate(settings.watermarkStyle),
+                                pill = stampIsPill(settings.watermarkStyle),
+                                stroke = settings.watermarkStyle == com.example.watermark.data.WatermarkStyle.STROKE,
+                                modifier = Modifier.widthIn(max = 324.dp)
+                            )
+                        } else {
+                            WatermarkView(
+                                settings = settings,
+                                text = wmText,
+                                details = stampParts.details.map { it.asText() },
+                                fontSize = (21f * stampSizeScale(settings.watermarkSize)).sp,
+                                maxLines = 3,
+                                modifier = Modifier.widthIn(max = 236.dp)
+                            )
+                        }
                     }
                 }
-                if (com.example.watermark.domain.IndustryLayout.effectiveLayout(settings) == com.example.watermark.data.WatermarkLayout.STAMP) {
-                    StampWatermarkView(
-                        time = stampParts.time,
-                        date = stampParts.date,
-                        week = stampParts.week,
-                        location = stampParts.location,
-                        coordinate = stampParts.coordinate,
-                        title = stampParts.title,
-                        extra = stampParts.extra,
-                        details = stampParts.details.map { it.asText() },
-                        color = Color(settings.watermarkColor),
-                        bgColor = Color(settings.watermarkBgColor),
-                        scale = 0.95f * stampSizeScale(settings.watermarkSize),
-                        plate = stampHasPlate(settings.watermarkStyle),
-                        pill = stampIsPill(settings.watermarkStyle),
-                        stroke = settings.watermarkStyle == com.example.watermark.data.WatermarkStyle.STROKE,
-                        modifier = Modifier.widthIn(max = 330.dp)
-                    )
-                } else {
-                    WatermarkView(
-                        settings = settings,
-                        text = wmText,
-                        details = stampParts.details.map { it.asText() },
-                        fontSize = (21f * stampSizeScale(settings.watermarkSize)).sp,
-                        maxLines = 3,
-                        modifier = Modifier.widthIn(max = 240.dp)
-                    )
-                }
+
+                // 右上角坐标地图：导出 marginX = 28s、marginY = 34s，s=1 时约 9.3dp / 11.3dp
+                StampMapThumb(
+                    latitude = currentFix?.latitude,
+                    longitude = currentFix?.longitude,
+                    scale = 1f,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(end = 9.3.dp, top = 11.3.dp)
+                )
+
+                // 右下角品牌角标：与地图同一套边距
+                StampBrandMark(
+                    code = stampParts.code,
+                    scale = 1f,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 9.3.dp, bottom = 11.3.dp)
+                )
             }
         }
-
-        // 右上角：坐标地图（两种排版都带，不挡控制）
-        StampMapThumb(
-            latitude = currentFix?.latitude,
-            longitude = currentFix?.longitude,
-            scale = 0.92f,
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(end = 22.dp, top = 156.dp)
-        )
 
         // 水平仪（放在水印之后，避免被底板压住）
         if (levelOn) {
             Canvas(Modifier.fillMaxSize()) {
-                val cx = size.width / 2f
-                // 往上放到画面 30% 处，避免压住居中的水印
-                val cy = size.height * 0.30f
+                val cx = (frameLeft + frameWidth / 2).toPx()
+                // 框内 30% 处，避开贴底水印
+                val cy = (frameTop + frameHeight * 0.30f).toPx()
                 val levelColor = if (kotlin.math.abs(rollDeg) < 1f) WmColor.Amber else Color(0x8CFFFFFF)
                 val rad = Math.toRadians(rollDeg.toDouble())
                 val halfLen = 70.dp.toPx()
@@ -665,21 +698,11 @@ fun CameraScreen(
             }
         }
 
-        // 右下角品牌角标（两种排版都带）
-        StampBrandMark(
-            code = stampParts.code,
-            scale = 0.95f,
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 20.dp, bottom = navBottom + 320.dp)
-        )
-
-        // 5.5 拍摄工具条：比例 / 定时 / 连拍 / 闪光 / 水平仪
+        // 5.5 拍摄工具条：比例 / 定时 / 连拍 / 闪光 / 水平仪（固定在取景框上方一行，永不压水印也不挤快门）
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .padding(bottom = navBottom + 262.dp)
+                .offset(y = 80.dp)
                 .padding(horizontal = 16.dp)
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -896,6 +919,7 @@ fun CameraScreen(
 
 /** 比例标签按竖屏方向显示：存储仍是横向命名（16:9），屏上写 9:16 更符合竖拍直觉。 */
 private fun ratioLabel(ratio: String): String = when (ratio) {
+    "4:3" -> "3:4"
     "16:9" -> "9:16"
     "FULL" -> "全屏"
     else -> ratio
@@ -1081,7 +1105,7 @@ fun capturePhoto(
                     try {
                         val decoded = decodeSampled(file)
                         file.delete()
-                        val bitmap = decoded?.let { cropToRatio(it, ratio) }
+                        val bitmap = decoded?.let { fitToRatio(it, ratio) }
                         android.os.Handler(android.os.Looper.getMainLooper()).post {
                             if (bitmap != null) onCaptured(bitmap) else onError("拍照失败：无法解码")
                         }
@@ -1102,29 +1126,51 @@ fun capturePhoto(
     )
 }
 
-/** 出片比例裁切：以画面中心为基准等比裁，FULL 表示不裁。 */
-private fun cropToRatio(bitmap: Bitmap, ratio: String): Bitmap {
+/**
+ * 出片比例适配：整张画面等比缩放后完整放进目标比例画布，**不裁切任何内容**，
+ * 空出来的区域用同一张图模糊铺底（letterbox），所以横竖都不会丢画面。
+ * target 统一按「高 / 宽」表达，与 current 同量纲，避免横竖颠倒。
+ */
+private fun fitToRatio(bitmap: Bitmap, ratio: String): Bitmap {
     val target = when (ratio) {
-        "4:3" -> 3f / 4f
-        "16:9" -> 9f / 16f
+        "4:3" -> 4f / 3f
+        "16:9" -> 16f / 9f
         "1:1" -> 1f
-        else -> return bitmap
+        "FULL" -> 3f / 2f
+        else -> 3f / 4f
     }
     val w = bitmap.width
     val h = bitmap.height
-    val current = h.toFloat() / w.toFloat()
-    if (kotlin.math.abs(current - target) < 0.01f) return bitmap
-    val (cw, ch) = if (current > target) {
-        // 太高 → 裁高度
-        w to (w * target).toInt()
-    } else {
-        (h / target).toInt() to h
-    }
-    val x = (w - cw) / 2
-    val y = (h - ch) / 2
-    val cropped = Bitmap.createBitmap(bitmap, x, y, cw, ch)
-    if (cropped !== bitmap) bitmap.recycle()
-    return cropped
+    if (w <= 0 || h <= 0) return bitmap
+    if (kotlin.math.abs(h.toFloat() / w - target) < 0.01f) return bitmap
+
+    // 画布取「能容纳原图的最小目标比例尺寸」：原图只补边、永不缩小，分辨率不损失
+    val cw = maxOf(w, (h / target).toInt())
+    val ch = maxOf(h, (w * target).toInt())
+    val out = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(out)
+    val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+
+    // 1) 底色：原图缩到 36px 宽再等比放大铺满（cover），廉价的柔和模糊
+    val bw = 36
+    val bh = maxOf(1, (h.toFloat() * bw / w).toInt())
+    val tiny = Bitmap.createScaledBitmap(bitmap, bw, bh, true)
+    val cover = maxOf(cw.toFloat() / bw, ch.toFloat() / bh)
+    val dw = bw * cover
+    val dh = bh * cover
+    canvas.drawBitmap(
+        tiny, null,
+        android.graphics.RectF((cw - dw) / 2f, (ch - dh) / 2f, (cw + dw) / 2f, (ch + dh) / 2f),
+        paint
+    )
+    if (tiny !== bitmap) tiny.recycle()
+
+    // 2) 压暗一档，让完整画面主体更跳
+    canvas.drawColor(android.graphics.Color.argb(56, 0, 0, 0))
+
+    // 3) 完整画面等比居中，不裁不拉伸
+    canvas.drawBitmap(bitmap, (cw - w) / 2f, (ch - h) / 2f, paint)
+    return out
 }
 
 private fun flashModeToX(mode: Int): Int = when (mode) {

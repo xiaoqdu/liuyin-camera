@@ -17,6 +17,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -49,6 +51,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -179,128 +182,163 @@ fun WatermarkPreviewScreen(
     }
     val navTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
 
-    Box(modifier = Modifier.fillMaxSize().background(WmColor.Ink)) {
-        photo?.let { bitmap ->
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(WmColor.Ink)) {
+        // 预览区 = 屏幕减去顶栏与底部面板；图片按真实比例完整显示，不裁不拉伸
+        val insetTop = navTop + 64.dp
+        val insetBottom = 318.dp
+        val areaH = maxHeight - insetTop - insetBottom
+        val bmp = photo
+        val aspect = if (bmp != null && bmp.height > 0) bmp.width.toFloat() / bmp.height.toFloat() else 3f / 4f
+        var rectW = maxWidth
+        var rectH = rectW / aspect
+        if (rectH > areaH) {
+            rectH = areaH
+            rectW = rectH * aspect
+        }
+        val rectLeft = (maxWidth - rectW) / 2
+        val rectTop = insetTop + (areaH - rectH) / 2
+        // 内层按 360dp 基准布局再整体放大：与导出 s = 图片宽 / 1080 等价
+        val wmScale = rectW / 360.dp
+
+        bmp?.let { bitmap ->
             Image(
                 bitmap = bitmap.asImageBitmap(),
                 contentDescription = "待加水印照片",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
+                contentScale = ContentScale.FillBounds,
+                modifier = Modifier
+                    .size(rectW, rectH)
+                    .offset(x = rectLeft, y = rectTop)
             )
         }
 
-        // 右上角坐标地图（两种排版都带）
-        StampMapThumb(
-            latitude = currentFix?.latitude,
-            longitude = currentFix?.longitude,
-            scale = 1f,
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(end = 20.dp, top = navTop + 64.dp)
-        )
-
-        // 右下角品牌角标（两种排版都带）
-        StampBrandMark(
-            code = stampParts.code,
-            scale = 1f,
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 22.dp, bottom = 348.dp)
-        )
-
-        // 安全区细框
+        // 水印层：坐标系 = 图片实际显示区，位置与字号跟导出完全同源
         Box(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(16.dp)
-                .padding(top = navTop, bottom = 120.dp)
-                .border(1.dp, Color(0x24FFFFFF), RoundedCornerShape(10.dp))
-        )
-
-        // 水印：真实可拖，位移最终写入导出
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 16.dp)
-                .padding(top = navTop + 66.dp, bottom = 330.dp)
-                .onGloballyPositioned {
-                    containerSize = Size(it.size.width.toFloat(), it.size.height.toFloat())
-                },
-            contentAlignment = settings.watermarkPosition.toAlignment()
+                .size(rectW, rectH)
+                .offset(x = rectLeft, y = rectTop)
+                .clip(RoundedCornerShape(12.dp))
         ) {
-            val baseX = when (settings.watermarkPosition) {
-                WatermarkPosition.TOP_RIGHT, WatermarkPosition.BOTTOM_RIGHT -> containerSize.width - wmSize.width
-                WatermarkPosition.CENTER -> (containerSize.width - wmSize.width) / 2f
-                else -> 0f
-            }
-            val baseY = when (settings.watermarkPosition) {
-                WatermarkPosition.BOTTOM_LEFT, WatermarkPosition.BOTTOM_RIGHT -> containerSize.height - wmSize.height
-                WatermarkPosition.CENTER -> (containerSize.height - wmSize.height) / 2f
-                else -> 0f
-            }
-
             Box(
                 modifier = Modifier
-                    .onGloballyPositioned { wmSize = Size(it.size.width.toFloat(), it.size.height.toFloat()) }
-                    .pointerInput(containerSize, wmSize, settings.watermarkPosition) {
-                        detectDragGestures { change, dragAmount ->
-                            change.consume()
-                            if (containerSize.width <= 0f || wmSize.width <= 0f) return@detectDragGestures
-                            val minX = minOf(0f, -baseX)
-                            val maxX = maxOf(0f, containerSize.width - wmSize.width - baseX)
-                            val minY = minOf(0f, -baseY)
-                            val maxY = maxOf(0f, containerSize.height - wmSize.height - baseY)
-                            drag = Offset(
-                                x = (drag.x + dragAmount.x).coerceIn(minX, maxX),
-                                y = (drag.y + dragAmount.y).coerceIn(minY, maxY)
-                            )
-                        }
+                    .size(rectW / wmScale, rectH / wmScale)
+                    .graphicsLayer {
+                        scaleX = wmScale
+                        scaleY = wmScale
+                        transformOrigin = TransformOrigin(0f, 0f)
                     }
-                    .graphicsOffset(drag)
             ) {
+                // 水印：真实可拖，位移最终写入导出（与导出同一套锚点与边距）
                 Box(
                     modifier = Modifier
-                        .dashedBorder(color = WmColor.Amber.copy(alpha = 0.85f), width = 1.5.dp, dash = 6.dp, gap = 5.dp, radius = 10.dp)
-                        .padding(6.dp)
-                        .drawBehind {
-                            val s = 8.dp.toPx()
-                            val c = WmColor.Amber
-                            val off = 4.dp.toPx()
-                            drawRect(c, Offset(-off, -off), Size(s, s))
-                            drawRect(c, Offset(size.width + off - s, -off), Size(s, s))
-                            drawRect(c, Offset(-off, size.height + off - s), Size(s, s))
-                            drawRect(c, Offset(size.width + off - s, size.height + off - s), Size(s, s))
-                        }
+                        .fillMaxSize()
+                        .padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 52.dp)
+                        .onGloballyPositioned {
+                            containerSize = Size(it.size.width.toFloat(), it.size.height.toFloat())
+                        },
+                    contentAlignment = settings.watermarkPosition.toAlignment()
                 ) {
-                    if (com.example.watermark.domain.IndustryLayout.effectiveLayout(settings) == com.example.watermark.data.WatermarkLayout.STAMP) {
-                        StampWatermarkView(
-                            time = stampParts.time,
-                            date = stampParts.date,
-                            week = stampParts.week,
-                            location = stampParts.location,
-                            coordinate = stampParts.coordinate,
-                            title = stampParts.title,
-                            extra = stampParts.extra,
-                            details = stampParts.details.map { it.asText() },
-                            color = androidx.compose.ui.graphics.Color(settings.watermarkColor),
-                            bgColor = androidx.compose.ui.graphics.Color(settings.watermarkBgColor),
-                            scale = 1f * stampSizeScale(settings.watermarkSize),
-                            plate = stampHasPlate(settings.watermarkStyle),
-                            pill = stampIsPill(settings.watermarkStyle),
-                            stroke = settings.watermarkStyle == com.example.watermark.data.WatermarkStyle.STROKE
-                        )
-                    } else {
-                        WatermarkView(
-                            settings = settings,
-                            text = text,
-                            details = stampParts.details.map { it.asText() },
-                            fontSize = (21f * stampSizeScale(settings.watermarkSize)).sp,
-                            maxLines = 4
-                        )
+                    val baseX = when (settings.watermarkPosition) {
+                        WatermarkPosition.TOP_RIGHT, WatermarkPosition.BOTTOM_RIGHT -> containerSize.width - wmSize.width
+                        WatermarkPosition.CENTER -> (containerSize.width - wmSize.width) / 2f
+                        else -> 0f
+                    }
+                    val baseY = when (settings.watermarkPosition) {
+                        WatermarkPosition.BOTTOM_LEFT, WatermarkPosition.BOTTOM_RIGHT -> containerSize.height - wmSize.height
+                        WatermarkPosition.CENTER -> (containerSize.height - wmSize.height) / 2f
+                        else -> 0f
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .onGloballyPositioned { wmSize = Size(it.size.width.toFloat(), it.size.height.toFloat()) }
+                            .pointerInput(containerSize, wmSize, settings.watermarkPosition) {
+                                detectDragGestures { change, dragAmount ->
+                                    change.consume()
+                                    if (containerSize.width <= 0f || wmSize.width <= 0f) return@detectDragGestures
+                                    val minX = minOf(0f, -baseX)
+                                    val maxX = maxOf(0f, containerSize.width - wmSize.width - baseX)
+                                    val minY = minOf(0f, -baseY)
+                                    val maxY = maxOf(0f, containerSize.height - wmSize.height - baseY)
+                                    drag = Offset(
+                                        x = (drag.x + dragAmount.x).coerceIn(minX, maxX),
+                                        y = (drag.y + dragAmount.y).coerceIn(minY, maxY)
+                                    )
+                                }
+                            }
+                            .graphicsOffset(drag)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .dashedBorder(color = WmColor.Amber.copy(alpha = 0.85f), width = 1.5.dp, dash = 6.dp, gap = 5.dp, radius = 10.dp)
+                                .padding(6.dp)
+                                .drawBehind {
+                                    val s = 8.dp.toPx()
+                                    val c = WmColor.Amber
+                                    val off = 4.dp.toPx()
+                                    drawRect(c, Offset(-off, -off), Size(s, s))
+                                    drawRect(c, Offset(size.width + off - s, -off), Size(s, s))
+                                    drawRect(c, Offset(-off, size.height + off - s), Size(s, s))
+                                    drawRect(c, Offset(size.width + off - s, size.height + off - s), Size(s, s))
+                                }
+                        ) {
+                            if (com.example.watermark.domain.IndustryLayout.effectiveLayout(settings) == com.example.watermark.data.WatermarkLayout.STAMP) {
+                                StampWatermarkView(
+                                    time = stampParts.time,
+                                    date = stampParts.date,
+                                    week = stampParts.week,
+                                    location = stampParts.location,
+                                    coordinate = stampParts.coordinate,
+                                    title = stampParts.title,
+                                    extra = stampParts.extra,
+                                    details = stampParts.details.map { it.asText() },
+                                    color = androidx.compose.ui.graphics.Color(settings.watermarkColor),
+                                    bgColor = androidx.compose.ui.graphics.Color(settings.watermarkBgColor),
+                                    scale = 1f * stampSizeScale(settings.watermarkSize),
+                                    plate = stampHasPlate(settings.watermarkStyle),
+                                    pill = stampIsPill(settings.watermarkStyle),
+                                    stroke = settings.watermarkStyle == com.example.watermark.data.WatermarkStyle.STROKE
+                                )
+                            } else {
+                                WatermarkView(
+                                    settings = settings,
+                                    text = text,
+                                    details = stampParts.details.map { it.asText() },
+                                    fontSize = (21f * stampSizeScale(settings.watermarkSize)).sp,
+                                    maxLines = 4
+                                )
+                            }
+                        }
                     }
                 }
+
+                // 右上角坐标地图（与导出 marginX = 28s、marginY = 34s 对齐）
+                StampMapThumb(
+                    latitude = currentFix?.latitude,
+                    longitude = currentFix?.longitude,
+                    scale = 1f,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(end = 9.3.dp, top = 11.3.dp)
+                )
+
+                // 右下角品牌角标
+                StampBrandMark(
+                    code = stampParts.code,
+                    scale = 1f,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 9.3.dp, bottom = 11.3.dp)
+                )
             }
         }
+
+        // 图片外框：方便看清出片边界
+        Box(
+            modifier = Modifier
+                .size(rectW, rectH)
+                .offset(x = rectLeft, y = rectTop)
+                .border(1.dp, Color(0x24FFFFFF), RoundedCornerShape(12.dp))
+        )
 
         // 顶部：返回 / 确认水印 / 重置
         Row(
