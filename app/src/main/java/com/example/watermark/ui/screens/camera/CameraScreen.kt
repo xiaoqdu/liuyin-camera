@@ -164,6 +164,7 @@ fun CameraScreen(
     val gridOn = settings.showGrid
     val levelOn = settings.showLevel
     val ratio = settings.cameraRatio
+    // 全屏档的真实比例由取景框几何算出，见 CameraRatioBridge
     val timerSec = settings.cameraTimerSec
     val burst = settings.cameraBurst
     val flashMode = settings.cameraFlash
@@ -202,11 +203,21 @@ fun CameraScreen(
                 ProcessCameraProvider.getInstance(context).get()
             }
             Log.d("CameraScreen", "binding preview for previewView=$previewView")
+            // 预览流和拍照流锁死同一个 4:3 传感器比例，否则真机上预览是 3:2、成片是 4:3，
+            // 1:1 / 9:16 框里的画面比例就会和导出的对不上
+            val sensorRatio = androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
+                .setAspectRatioStrategy(
+                    androidx.camera.core.resolutionselector.AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+                )
+                .build()
             // PreviewView 自己管 Surface 与画面比例（FIT_CENTER），取景框看到的就是完整画面
-            val preview = Preview.Builder().build().also { p ->
-                p.setSurfaceProvider(previewView.surfaceProvider)
-            }
+            val preview = Preview.Builder()
+                .setResolutionSelector(sensorRatio)
+                .build().also { p ->
+                    p.setSurfaceProvider(previewView.surfaceProvider)
+                }
             val imgCapture = ImageCapture.Builder()
+                .setResolutionSelector(sensorRatio)
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                 .build()
 
@@ -451,27 +462,48 @@ fun CameraScreen(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(WmColor.Ink)) {
         val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-        // 出片画布比例（高 / 宽）：4:3 / 9:16 / 1:1，全屏不裁 = 传感器 3:4
-        val targetAspect = when (ratio) {
-            "1:1" -> 1f
-            "16:9" -> 16f / 9f
-            "FULL" -> 3f / 2f
-            else -> 4f / 3f
-        }
+        // 出片画布比例（高 / 宽）：4:3 / 9:16 / 1:1，全屏按可用区比例铺满
         // 取景框 = 出片画布在屏幕上的投影，比例严格一致，框里看到的就是最后那张图
         val topBar = 146.dp
         val bottomBar = navBottom + 232.dp
         val availH = maxHeight - topBar - bottomBar
-        var frameWidth = maxWidth * 0.94f
+        // 全屏档就是要「铺满可用区」：比例取 可用高/可用宽，不再固定 3:2（3:2 在长屏手机上会把框挤成窄条）
+        val fullFill = ratio == "FULL"
+        val targetAspect = when (ratio) {
+            "1:1" -> 1f
+            "16:9" -> 16f / 9f
+            "FULL" -> (availH / maxWidth).coerceIn(0.5f, 3f)
+            else -> 4f / 3f
+        }
+        var frameWidth = if (fullFill) maxWidth else maxWidth * 0.94f
         var frameHeight = frameWidth * targetAspect
         if (frameHeight > availH) {
             frameHeight = availH
             frameWidth = frameHeight / targetAspect
         }
+        // 出片时要按同一比例补边：把全屏档的真实比例交给拍照链路（跨线程读，用 object 承载）
+        CameraRatioBridge.fullAspect = targetAspect
         val frameLeft = (maxWidth - frameWidth) / 2
         val frameTop = topBar + (availH - frameHeight) / 2
         // 设计基准 360dp ↔ 导出 1080px，缩放层保证水印字号与间距和导出一致
         val wmScale = frameWidth / 360.dp
+        // 内层坐标系尺寸（等价导出的 1080px 画布），四边 5% 内缩与导出锚点完全一致
+        val innerW = frameWidth / wmScale
+        val innerH = frameHeight / wmScale
+        // 水印边距必须与导出引擎逐像素同一套：
+        // STAMP 导出用 28s/34s（s=出片宽/1080），在 360dp 基准层里等价 9.333dp / 11.333dp；
+        // 卡片导出用 5%/95% 锚点，这里同样取 5%。
+        val stampLayout =
+            com.example.watermark.domain.IndustryLayout.effectiveLayout(settings) ==
+                com.example.watermark.data.WatermarkLayout.STAMP
+        val padX = if (stampLayout) 9.333.dp else innerW * 0.05f
+        val padY = if (stampLayout) 11.333.dp else innerH * 0.05f
+        Log.d(
+            "CameraScreen",
+            "density=${androidx.compose.ui.platform.LocalDensity.current.density} " +
+                "maxW=$maxWidth maxH=$maxHeight frame=${frameWidth}x${frameHeight} " +
+                "left=$frameLeft top=$frameTop inner=${innerW}x${innerH} scale=$wmScale ratio=$ratio"
+        )
 
         // 1. 取景层：框内即出片范围（完整画面，不裁）
         AndroidView(
@@ -575,11 +607,13 @@ fun CameraScreen(
             modifier = Modifier
                 .size(frameWidth, frameHeight)
                 .offset(x = frameLeft, y = frameTop)
-                .clip(RoundedCornerShape(16.dp))
+                .clip(RoundedCornerShape(16.dp)),
+            contentAlignment = Alignment.TopStart
         ) {
             // 内层按 360dp 设计基准布局，再整体放大到框大小：与导出 s = 图片宽/1080 等价
             Box(
                 modifier = Modifier
+                    .align(Alignment.TopStart)
                     .size(frameWidth / wmScale, frameHeight / wmScale)
                     .graphicsLayer {
                         scaleX = wmScale
@@ -590,8 +624,8 @@ fun CameraScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        // 导出锚点是 5% 内缩；底部再留出右下角标的位置（导出同样会避让）
-                        .padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 52.dp),
+                        // 导出锚点是四边 5% 内缩，这里用同一套，不再额外让位
+                        .padding(start = padX, end = padX, top = padY, bottom = padY),
                     contentAlignment = when (settings.watermarkPosition) {
                         WatermarkPosition.TOP_LEFT -> Alignment.TopStart
                         WatermarkPosition.TOP_RIGHT -> Alignment.TopEnd
@@ -1105,7 +1139,7 @@ fun capturePhoto(
                     try {
                         val decoded = decodeSampled(file)
                         file.delete()
-                        val bitmap = decoded?.let { fitToRatio(it, ratio) }
+                        val bitmap = decoded?.let { fitToRatio(it, ratio, CameraRatioBridge.fullAspect) }
                         android.os.Handler(android.os.Looper.getMainLooper()).post {
                             if (bitmap != null) onCaptured(bitmap) else onError("拍照失败：无法解码")
                         }
@@ -1131,12 +1165,12 @@ fun capturePhoto(
  * 空出来的区域用同一张图模糊铺底（letterbox），所以横竖都不会丢画面。
  * target 统一按「高 / 宽」表达，与 current 同量纲，避免横竖颠倒。
  */
-private fun fitToRatio(bitmap: Bitmap, ratio: String): Bitmap {
+private fun fitToRatio(bitmap: Bitmap, ratio: String, fullAspect: Float = 1.5f): Bitmap {
     val target = when (ratio) {
         "4:3" -> 4f / 3f
         "16:9" -> 16f / 9f
         "1:1" -> 1f
-        "FULL" -> 3f / 2f
+        "FULL" -> fullAspect
         else -> 3f / 4f
     }
     val w = bitmap.width
@@ -1173,8 +1207,13 @@ private fun fitToRatio(bitmap: Bitmap, ratio: String): Bitmap {
     return out
 }
 
-private fun flashModeToX(mode: Int): Int = when (mode) {
-    1 -> ImageCapture.FLASH_MODE_ON
+/** 全屏档的真实出片比例（可用高 / 可用宽）：取景框几何写入，拍照线程读取，保证成片与框同比例。 */
+object CameraRatioBridge {
+    @Volatile
+    var fullAspect: Float = 1.5f
+}
+
+private fun flashModeToX(mode: Int): Int = when (mode) {    1 -> ImageCapture.FLASH_MODE_ON
     2 -> ImageCapture.FLASH_MODE_AUTO
     else -> ImageCapture.FLASH_MODE_OFF
 }

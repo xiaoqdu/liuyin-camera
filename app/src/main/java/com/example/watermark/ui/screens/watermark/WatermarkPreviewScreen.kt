@@ -199,6 +199,16 @@ fun WatermarkPreviewScreen(
         val rectTop = insetTop + (areaH - rectH) / 2
         // 内层按 360dp 基准布局再整体放大：与导出 s = 图片宽 / 1080 等价
         val wmScale = rectW / 360.dp
+        // 四边 5% 内缩，与导出锚点同源
+        val innerW = rectW / wmScale
+        val innerH = rectH / wmScale
+        // 与导出引擎逐像素同一套：STAMP 用 28s/34s（360dp 基准层等价 9.333/11.333dp），
+        // 卡片用 5%/95% 锚点
+        val stampLayout =
+            com.example.watermark.domain.IndustryLayout.effectiveLayout(settings) ==
+                com.example.watermark.data.WatermarkLayout.STAMP
+        val padX = if (stampLayout) 9.333.dp else innerW * 0.05f
+        val padY = if (stampLayout) 11.333.dp else innerH * 0.05f
 
         bmp?.let { bitmap ->
             Image(
@@ -216,10 +226,12 @@ fun WatermarkPreviewScreen(
             modifier = Modifier
                 .size(rectW, rectH)
                 .offset(x = rectLeft, y = rectTop)
-                .clip(RoundedCornerShape(12.dp))
+                .clip(RoundedCornerShape(12.dp)),
+            contentAlignment = Alignment.TopStart
         ) {
             Box(
                 modifier = Modifier
+                    .align(Alignment.TopStart)
                     .size(rectW / wmScale, rectH / wmScale)
                     .graphicsLayer {
                         scaleX = wmScale
@@ -231,7 +243,7 @@ fun WatermarkPreviewScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 52.dp)
+                        .padding(start = padX, end = padX, top = padY, bottom = padY)
                         .onGloballyPositioned {
                             containerSize = Size(it.size.width.toFloat(), it.size.height.toFloat())
                         },
